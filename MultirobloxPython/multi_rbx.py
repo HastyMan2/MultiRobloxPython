@@ -9,6 +9,7 @@ import ctypes.wintypes as wt
 import json
 import os
 import random
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -25,6 +26,8 @@ import requests
 APP_DIR = os.path.join(os.environ.get("APPDATA", "."), "MultiRBX")
 os.makedirs(APP_DIR, exist_ok=True)
 CFG_PATH = os.path.join(APP_DIR, "config.json")
+PROFILES_DIR = os.path.join(APP_DIR, "profiles")   # one saved browser session per account
+os.makedirs(PROFILES_DIR, exist_ok=True)
 ROBLOX_EXE = "robloxplayerbeta.exe"
 
 
@@ -217,22 +220,33 @@ def roblox_pids():
     return out
 
 
-# ---------------------------------------------------------------- browser login (own process)
-def run_login_window(out_path):
-    """Opens a real Roblox login page in an embedded browser (WebView2). When you finish logging in,
-    the session cookie is encrypted with DPAPI and written to out_path, then the window closes.
-    Runs in a separate process so every login starts from a completely clean browser session."""
+# ---------------------------------------------------------------- embedded browser (own process)
+def _child_cmd(*args):
+    base = [sys.executable] if getattr(sys, "frozen", False) else [sys.executable, os.path.abspath(__file__)]
+    return base + [str(a) for a in args]
+
+
+def _open_webview(title, url, storage, watcher=None):
+    import webview
+    closed = threading.Event()
+    win = webview.create_window(title, url, width=520, height=760)
+    win.events.closed += closed.set
+    if watcher:
+        webview.start(watcher, (win, closed), private_mode=False, storage_path=storage)
+    else:
+        webview.start(private_mode=False, storage_path=storage)
+
+
+def run_login_window(out_path, profile_dir):
+    """Opens the Roblox login page in an embedded browser (WebView2). Once you've logged in, the session
+    cookie is encrypted with DPAPI and written to out_path and the window closes. The browser session
+    lives in profile_dir so the Settings button can reopen it already logged in."""
     try:
-        import webview
+        import webview  # noqa: F401
     except ImportError:
         sys.exit(2)
-    tmp = tempfile.mkdtemp(prefix="multirbx_")
-    closed = threading.Event()
-    win = webview.create_window("Log in to Roblox - this window closes by itself when you're done",
-                                "https://www.roblox.com/login", width=520, height=760)
-    win.events.closed += closed.set
 
-    def watch(window):
+    def watch(window, closed):
         while not closed.is_set():
             time.sleep(1)
             try:
@@ -247,40 +261,67 @@ def run_login_window(out_path):
                 if m is not None and m.value:
                     with open(out_path, "w", encoding="ascii") as f:
                         f.write(protect(m.value))
-                    time.sleep(1)
+                    time.sleep(2)   # let the browser flush its session to disk
                     window.destroy()
                     return
 
     try:
-        webview.start(watch, win, private_mode=False, storage_path=tmp)
+        _open_webview("Log in to Roblox - this window closes by itself when you're done",
+                      "https://www.roblox.com/login", profile_dir, watch)
     except Exception:
         sys.exit(3)
-    finally:
-        import shutil
-        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def run_browse_window(url, profile_dir, title):
+    try:
+        import webview  # noqa: F401
+    except ImportError:
+        sys.exit(2)
+    try:
+        _open_webview(title, url, profile_dir)
+    except Exception:
+        sys.exit(3)
 
 
 def browser_login():
-    """Parent side: spawn the login window, return the cookie once the user has logged in."""
+    """Parent side: run the login window in its own process. Returns (cookie, temp_profile_dir)."""
     out = os.path.join(tempfile.gettempdir(), f"multirbx_{os.getpid()}_{int(time.time())}.tmp")
-    if getattr(sys, "frozen", False):
-        cmd = [sys.executable, "--login", out]
-    else:
-        cmd = [sys.executable, os.path.abspath(__file__), "--login", out]
-    proc = subprocess.run(cmd)
-    if proc.returncode == 2:
-        raise RuntimeError("The 'pywebview' package is missing.\nRun:  python -m pip install pywebview")
-    if proc.returncode == 3 or not os.path.exists(out):
-        raise RuntimeError("Login window was closed before the login finished "
-                           "(or WebView2 isn't installed).")
+    profile_tmp = tempfile.mkdtemp(prefix="multirbx_profile_")
     try:
+        proc = subprocess.run(_child_cmd("--login", out, profile_tmp))
+        if proc.returncode == 2:
+            raise RuntimeError("The 'pywebview' package is missing.\nRun:  python -m pip install pywebview")
+        if proc.returncode == 3 or not os.path.exists(out):
+            raise RuntimeError("Login window was closed before the login finished "
+                               "(or WebView2 isn't installed).")
         with open(out, "r", encoding="ascii") as f:
-            return unprotect(f.read().strip())
+            cookie = unprotect(f.read().strip())
+    except Exception:
+        shutil.rmtree(profile_tmp, ignore_errors=True)
+        raise
     finally:
         try:
             os.remove(out)
         except OSError:
             pass
+    return cookie, profile_tmp
+
+
+def install_profile(uid, src):
+    """Move a finished login's browser session to profiles/<user id>."""
+    dst = os.path.join(PROFILES_DIR, str(uid))
+    for _ in range(10):
+        if os.path.exists(dst):
+            shutil.rmtree(dst, ignore_errors=True)
+        if os.path.exists(dst):
+            time.sleep(1)
+            continue
+        try:
+            shutil.move(src, dst)
+            return
+        except OSError:
+            time.sleep(1)   # browser helper processes may still be releasing files
+    shutil.rmtree(src, ignore_errors=True)
 
 
 # ---------------------------------------------------------------- GUI
@@ -341,6 +382,7 @@ class App(tk.Tk):
         btns.pack(fill="x")
         ttk.Button(btns, text="Login / add account", command=self.login_add_account).pack(side="left", padx=4)
         ttk.Button(btns, text="Add via cookie", command=self.add_account).pack(side="left", padx=4)
+        ttk.Button(btns, text="Open settings", command=self.open_settings).pack(side="left", padx=4)
         ttk.Button(btns, text="Remove", command=self.remove_account).pack(side="left", padx=4)
         ttk.Button(btns, text="Launch selected", command=self.launch_selected).pack(side="right", padx=4)
         self._fill_accounts()
@@ -359,8 +401,15 @@ class App(tk.Tk):
             self.cfg["launch_delay"] = 8
         save_cfg(self.cfg)
 
-    def _store_account(self, cookie):
-        name, uid = validate_cookie(cookie)
+    def _store_account(self, cookie, profile_src=None):
+        try:
+            name, uid = validate_cookie(cookie)
+        except Exception:
+            if profile_src:
+                shutil.rmtree(profile_src, ignore_errors=True)
+            raise
+        if profile_src:
+            install_profile(uid, profile_src)
         self.cfg["accounts"] = [a for a in self.cfg["accounts"] if a["user_id"] != uid]
         self.cfg["accounts"].append({"name": name, "user_id": uid, "cookie": protect(cookie)})
         save_cfg(self.cfg)
@@ -373,7 +422,8 @@ class App(tk.Tk):
 
         def work():
             try:
-                self._store_account(browser_login())
+                cookie, profile_tmp = browser_login()
+                self._store_account(cookie, profile_tmp)
             except Exception as e:
                 self.after(0, lambda: messagebox.showerror("Login", str(e)))
             finally:
@@ -399,9 +449,27 @@ class App(tk.Tk):
 
         threading.Thread(target=work, daemon=True).start()
 
+    def open_settings(self):
+        """Open Roblox's own settings page in a browser window already logged into this account."""
+        sel = self.acc_tree.selection()
+        if len(sel) != 1:
+            messagebox.showinfo("Settings", "Select exactly one account first.")
+            return
+        acc = self.cfg["accounts"][int(sel[0])]
+        prof = os.path.join(PROFILES_DIR, str(acc["user_id"]))
+        if not os.path.isdir(prof):
+            messagebox.showinfo("Settings",
+                                "This account has no saved browser session (it was added by cookie).\n"
+                                "Use 'Login / add account' once for it and this button will work.")
+            return
+        subprocess.Popen(_child_cmd("--browse", "https://www.roblox.com/my/account", prof,
+                                    f"Roblox settings - {acc['name']}"))
+
     def remove_account(self):
         idx = sorted((int(i) for i in self.acc_tree.selection()), reverse=True)
         for i in idx:
+            shutil.rmtree(os.path.join(PROFILES_DIR, str(self.cfg["accounts"][i]["user_id"])),
+                          ignore_errors=True)
             del self.cfg["accounts"][i]
         save_cfg(self.cfg)
         self._fill_accounts()
@@ -528,6 +596,11 @@ if __name__ == "__main__":
     if os.name != "nt":
         raise SystemExit("MultiRBX only runs on Windows.")
     if "--login" in sys.argv:
-        run_login_window(sys.argv[sys.argv.index("--login") + 1])
+        i = sys.argv.index("--login")
+        run_login_window(sys.argv[i + 1], sys.argv[i + 2])
+        raise SystemExit(0)
+    if "--browse" in sys.argv:
+        i = sys.argv.index("--browse")
+        run_browse_window(sys.argv[i + 1], sys.argv[i + 2], sys.argv[i + 3])
         raise SystemExit(0)
     App().mainloop()
