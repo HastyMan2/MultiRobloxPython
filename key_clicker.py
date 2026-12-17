@@ -2,9 +2,9 @@
 Key clicker for MultiRBX.
 
 A library of named SNAPSHOTS, each one a routine:
-  1. a spot in the window where the cursor is placed,
+  1. optionally, a spot in the window where the cursor is placed (without one the cursor is not moved),
   2. the key(s) pressed there,
-  3. optionally a left click at the same spot a set number of seconds after the key press,
+  3. optionally a left click at the spot a set number of seconds after the key press (needs a spot),
   and how often the routine repeats.
 A snapshot can run on a timer, or only when a PICTURE is seen in the instance (optionally inside a chosen area):
 then the key is pressed when the picture matches, and again after the repeat time while it is still there.
@@ -64,7 +64,13 @@ def snapshot_summary(name, snap):
         missing = "" if snap.get("pic_file") else "  [no picture yet]"
     else:
         when, missing = f"every {snap.get('every', '10')}s", ""
-    return f"{name}:  {keys}{click}, {when}" + ("" if snap.get("spot") else "  [no spot yet]") + missing
+    if snap.get("spot"):
+        where = ""
+    elif snap.get("click"):
+        where = "  [left click needs a spot]"
+    else:
+        where = "  [cursor not moved]"
+    return f"{name}:  {keys}{click}, {when}{where}{missing}"
 
 
 def picture_seen(frame, pic, thr, shape):
@@ -114,9 +120,6 @@ def build_routines(order, assign, snapshots, enabled):
             if not snap:
                 problems.append(f"{key}: snapshot '{name}' no longer exists - skipped")
                 continue
-            if not snap.get("spot"):
-                problems.append(f"{key}: snapshot '{name}' has no spot - skipped")
-                continue
             seq = parse_key_sequence(snap.get("keys", ""))
             if seq is None:
                 problems.append(f"{key}: snapshot '{name}' has an unknown key in '{snap.get('keys')}' - skipped")
@@ -125,11 +128,14 @@ def build_routines(order, assign, snapshots, enabled):
             if not seq and not click:
                 problems.append(f"{key}: snapshot '{name}' has no key and no click - skipped")
                 continue
+            if click and not snap.get("spot"):
+                problems.append(f"{key}: snapshot '{name}' has a left click but no spot to click - skipped")
+                continue
             trigger = snap.get("trigger", "timer")
             if trigger == "picture" and not snap.get("pic_file"):
                 problems.append(f"{key}: snapshot '{name}' waits for a picture but none is set - skipped")
                 continue
-            out.append({"key": key, "name": name, "spot": tuple(snap["spot"]), "seq": seq,
+            out.append({"key": key, "name": name, "spot": tuple(snap["spot"]) if snap.get("spot") else None, "seq": seq,
                         "keys": snap.get("keys", ""), "click": click, "delay": to_float(snap.get("delay"), 1.0),
                         "every": to_float(snap.get("every"), 10.0, 1.0), "trigger": trigger,
                         "pic_file": snap.get("pic_file"), "pic_ref_w": snap.get("pic_ref_w", 0),
@@ -359,7 +365,7 @@ class KeyTab(ttk.Frame):
     # ---- layout
     def _build(self, st):
         ttk.Label(self, foreground="gray", justify="left", text=(
-            "1) Save snapshots (spot + key + optional left click) in the library.  2) Assign them to instances.  "
+            "1) Save snapshots (key, optional spot, optional left click) in the library.  2) Assign them to instances.  "
             "3) Order the instances (top = first).\n"
             "Feature priority: 1 Disconnect detector, 2 Item clicker, 3 Key clicker - this one waits for the others "
             "and skips instances that disconnected.")).pack(anchor="w", padx=4, pady=(0, 4))
@@ -386,7 +392,8 @@ class KeyTab(ttk.Frame):
         self.lib.bind("<<ListboxSelect>>", self._on_lib_select)
         btns = ttk.Frame(lib)
         btns.pack(side="left", padx=4)
-        rows = [[("New from selected instance...", self.new_snapshot), ("Set spot...", self.set_spot),
+        rows = [[("New (no spot)...", self.new_blank_snapshot), ("New with spot...", self.new_snapshot),
+                 ("Set spot...", self.set_spot), ("Clear spot", self.clear_spot),
                  ("Rename...", self.rename_snapshot), ("Delete", self.delete_snapshot)],
                 [("Assign highlighted to selected instance", self.assign_highlighted),
                  ("Remove highlighted from instance", self.unassign_highlighted),
@@ -422,7 +429,8 @@ class KeyTab(ttk.Frame):
         for v in (self.keys_var, self.click_var, self.delay_var, self.every_var, self.trig_var):
             v.trace_add("write", self._form_changed)
         ttk.Label(self, foreground="gray", text="Keys: names like E, Space, Enter, F, Shift+E, 1 - several separated "
-                  "by commas are pressed in order. Leave empty to only click.\nWith 'only when a picture is seen', the routine "
+                  "by commas are pressed in order. Leave empty to only click.\nThe spot is optional: without one the cursor "
+                  "isn't moved and only the key is pressed (a left click needs a spot).\nWith 'only when a picture is seen', the routine "
                   "runs when the picture appears, and again after the repeat time while it is still there."
                   ).pack(anchor="w", padx=6)
 
@@ -634,6 +642,37 @@ class KeyTab(ttk.Frame):
             return
         SpotPicker(self, self.app, inst[0], f"{key} - {name}", CAP_MODES[self.cap_var.get()],
                    prev.get("spot") if prev else None, lambda spot, n=name, k=key: self._spot_saved(n, spot, k))
+
+    def new_blank_snapshot(self):
+        """A snapshot without a cursor spot: it only presses its key(s)."""
+        name = (simpledialog.askstring("New snapshot", "Name for the snapshot (no spot - the cursor is not moved):",
+                                       parent=self) or "").strip()
+        if not name:
+            return
+        if name in self.data["snapshots"] and not messagebox.askyesno(
+                "Key clicker", f"A snapshot called '{name}' already exists. Replace it?"):
+            return
+        self.data["snapshots"][name] = dict(DEFAULT_SNAPSHOT, spot=None)
+        origin = self._selected_key()
+        if origin and not self.data["assign"].get(origin):
+            self.data["assign"][origin] = [name]
+            self.data["enabled"].setdefault(origin, True)
+            self.log(f"Assigned '{name}' to {origin}.")
+        self.log(f"Saved snapshot '{name}' - set its key(s) in the form below.")
+        self._flush()
+        self._refresh()
+        self._refresh_lib()
+        self.lib.selection_clear(0, "end")
+        self.lib.selection_set(self._lib_rows.index(name))
+        self._on_lib_select()
+
+    def clear_spot(self):
+        name = self._one_snapshot()
+        if name:
+            self.data["snapshots"][name]["spot"] = None
+            self._dirty()
+            self._refresh_lib()
+            self.lib.selection_set(self._lib_rows.index(name))
 
     def set_spot(self):
         name = self._one_snapshot()
@@ -868,8 +907,8 @@ class KeyTab(ttk.Frame):
         for p in problems:
             self.log(p)
         if not routines:
-            messagebox.showinfo("Key clicker", "Assign at least one complete snapshot (spot + key or click) to an "
-                                "instance first, and leave that instance enabled.")
+            messagebox.showinfo("Key clicker", "Assign at least one complete snapshot (a key, or a spot + left click) "
+                                "to an instance first, and leave that instance enabled.")
             return
         self._flush()
         self.stop.clear()
@@ -991,10 +1030,12 @@ class KeyTab(ttk.Frame):
         try:
             state = focus_begin(hwnd)
             try:
-                x, y = spot_pixel(rp["spot"], client_size(hwnd))
-                if not move_in_focus(hwnd, x, y):
-                    raise RuntimeError("cursor wouldn't move to the spot")
-                time.sleep(0.12)                                   # let the game register the hover
+                x = y = None
+                if rp["spot"]:                                     # the spot is optional: no spot, no cursor move
+                    x, y = spot_pixel(rp["spot"], client_size(hwnd))
+                    if not move_in_focus(hwnd, x, y):
+                        raise RuntimeError("cursor wouldn't move to the spot")
+                    time.sleep(0.12)                               # let the game register the hover
                 if rp["seq"]:
                     press_keys_focused(rp["seq"])
                 if rp["click"] and not later_click:
