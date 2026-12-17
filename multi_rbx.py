@@ -55,6 +55,54 @@ kernel32.OpenProcess.restype = wt.HANDLE
 kernel32.CreateJobObjectW.restype = wt.HANDLE
 kernel32.CreateMutexW.restype = wt.HANDLE
 kernel32.CreateEventW.restype = wt.HANDLE
+kernel32.GetCurrentThreadId.restype = wt.DWORD
+
+user32 = ctypes.WinDLL("user32", use_last_error=True)
+WNDENUMPROC = ctypes.WINFUNCTYPE(wt.BOOL, wt.HWND, wt.LPARAM)
+user32.EnumWindows.argtypes = [WNDENUMPROC, wt.LPARAM]
+user32.GetWindowThreadProcessId.argtypes = [wt.HWND, ctypes.POINTER(wt.DWORD)]
+user32.IsWindowVisible.argtypes = [wt.HWND]
+user32.GetWindowTextLengthW.argtypes = [wt.HWND]
+user32.IsIconic.argtypes = [wt.HWND]
+user32.ShowWindow.argtypes = [wt.HWND, ctypes.c_int]
+user32.BringWindowToTop.argtypes = [wt.HWND]
+user32.SetForegroundWindow.argtypes = [wt.HWND]
+user32.GetForegroundWindow.restype = wt.HWND
+user32.AttachThreadInput.argtypes = [wt.DWORD, wt.DWORD, wt.BOOL]
+SW_RESTORE = 9
+
+
+def find_window(pid):
+    """Main visible window of a process (None if it has none)."""
+    found = []
+
+    @WNDENUMPROC
+    def cb(hwnd, _lparam):
+        owner = wt.DWORD()
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(owner))
+        if owner.value == pid and user32.IsWindowVisible(hwnd):
+            found.append(hwnd)
+        return True
+
+    user32.EnumWindows(cb, 0)
+    titled = [h for h in found if user32.GetWindowTextLengthW(h) > 0]
+    return (titled or found or [None])[0]
+
+
+def bring_to_front(hwnd):
+    """Restore the window if it is minimized and switch to it. True if Windows allowed the switch."""
+    if user32.IsIconic(hwnd):
+        user32.ShowWindow(hwnd, SW_RESTORE)
+    prev = user32.GetForegroundWindow()
+    me = kernel32.GetCurrentThreadId()
+    prev_thread = user32.GetWindowThreadProcessId(prev, None) if prev else 0
+    if prev_thread:                       # sharing input state with the current foreground window lets us take over
+        user32.AttachThreadInput(me, prev_thread, True)
+    user32.BringWindowToTop(hwnd)
+    ok = user32.SetForegroundWindow(hwnd)
+    if prev_thread:
+        user32.AttachThreadInput(me, prev_thread, False)
+    return bool(ok)
 
 PROCESS_SET_QUOTA = 0x0100
 PROCESS_TERMINATE = 0x0001
@@ -462,6 +510,21 @@ class App(tk.Tk):
         self.ask_description(keys, "Account description")
         self._fill_accounts()
 
+    def bring_instance_to_front(self):
+        pids = self._selected_pids()
+        if len(pids) != 1:
+            messagebox.showinfo("Instances", "Select exactly one instance in the list first.")
+            return
+        pid = pids[0]
+        label = self.labels.get(pid, "?")
+        hwnd = find_window(pid)
+        if not hwnd:
+            messagebox.showinfo("Instances", "Couldn't find that instance's window - it may still be starting.")
+        elif bring_to_front(hwnd):
+            self._update_status(f"Brought {label} (PID {pid}) to the front")
+        else:
+            self._update_status(f"Windows wouldn't switch to {label} (PID {pid}) - click its taskbar button")
+
     def edit_instance_description(self, _event=None):
         keys = [_inst_key(pid, self.labels.get(pid, "?")) for pid in self._selected_pids()]
         self.ask_description(keys, "Instance description")
@@ -659,6 +722,10 @@ class App(tk.Tk):
         ttk.Button(row, text="Clear limits", command=self.clear_limits).pack(side="left")
         ttk.Button(row, text="Set description...", command=self.edit_instance_description).pack(side="left", padx=8)
         ttk.Button(row, text="Close selected", command=self.kill_selected).pack(side="right", padx=4)
+        row2 = ttk.Frame(f)
+        row2.pack(fill="x", pady=(0, 4))
+        ttk.Button(row2, text="Bring selected to front", command=self.bring_instance_to_front).pack(side="left", padx=4)
+        ttk.Label(row2, text="(select one instance)", foreground="gray").pack(side="left")
         ttk.Label(f, text="RAM cap is a hard working-set limit: very low values (<1000 MB) make Roblox "
                           "page heavily and stutter.", foreground="gray").pack(anchor="w", padx=4)
 
