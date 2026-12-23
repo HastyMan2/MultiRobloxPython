@@ -1,7 +1,7 @@
 """
 MultiRBX - multi-instance Roblox launcher, per-instance CPU/RAM limiter, and alt account manager.
 Windows only.   pip install psutil requests pywebview opencv-python numpy pillow rapidocr-onnxruntime
-Keep vision.py, item_clicker.py and key_clicker.py in the same folder (they provide the detector / clicker tabs).
+Keep vision.py, item_clicker.py, key_clicker.py and event_detector.py in the same folder (the detector / clicker tabs).
 Run this BEFORE opening any Roblox window (the multi-instance lock must be held by this app first).
 Keep it running while your Roblox windows are open.
 """
@@ -396,6 +396,11 @@ def _load_keys():
     return key_clicker.KeyTab
 
 
+def _load_events():
+    import event_detector
+    return event_detector.EventTab
+
+
 class LazyFeature:
     """A tab behind an on/off checkbox. While it is off, its code and libraries aren't even loaded."""
 
@@ -477,12 +482,34 @@ class App(tk.Tk):
                         "Key clicker  (moves the cursor to a spot, presses a key, optional left click after a delay)",
                         _load_keys, "key_clicker_on",
                         "key_clicker.py and vision.py must be in the same folder as this program.", off),
+            LazyFeature(self, nb, "Event detector",
+                        "Event detector  (reads text in an area of each instance and pings Discord roles through a webhook)",
+                        _load_events, "event_detector_on",
+                        "event_detector.py and vision.py must be in the same folder as this program.", off),
         ]
         self.after(1500, self._tick)
 
     def notify_disconnect(self, pid, label):
         self.bell()
         self._update_status(f"DISCONNECTED: {label} (PID {pid})")
+
+    def protect_text(self, text):
+        return protect(text)
+
+    def unprotect_text(self, hex_text):
+        return unprotect(hex_text)
+
+    def set_event_area(self, rel, key):
+        """The event detector's read area (set from the disconnect detector's capture or its own picker)."""
+        self.cfg["event_area"] = {"region": list(rel) if rel else None, "key": key}
+        save_cfg(self.cfg)
+        for f in self.features:
+            if f.cfg_key == "event_detector_on" and f.tab is not None:
+                f.tab.apply_area(rel, key)
+
+    def notify_event(self, name, label):
+        self.bell()
+        self._update_status(f"EVENT: {name} on {label}")
 
     def describe(self, key):
         return self.cfg.get("descriptions", {}).get(key, "")
